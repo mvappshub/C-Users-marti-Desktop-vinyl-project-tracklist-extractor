@@ -1,0 +1,44 @@
+{
+  "source_file": "Studio C Mastering & Lacquer Cutting",
+  "path_id": "Cosmic Drifters - Echoes from the Chromatic Void - Side A",
+  "tracks": [
+    {
+      "title": "A1",
+      "side": "A",
+      "position": 1,
+      "duration_seconds": 250,
+      "duration_formatted": "04:10"
+    },
+    {
+      "title": "A2",
+      "side": "A",
+      "position": 2,
+      "duration_seconds": 270,
+      "duration_formatted": "04:30"
+    },
+    {
+      "title": "A3",
+      "side": "A",
+      "position": 3,
+      "duration_seconds": 210,
+      "duration_formatted": "03:30"
+    },
+    {
+      "title": "A4",
+      "side": "A",
+      "position": 4,
+      "duration_seconds": 285,
+      "duration_formatted": "04:45"
+    },
+    {
+      "title": "A5",
+      "side": "A",
+      "position": 5,
+      "duration_seconds": 230,
+      "duration_formatted": "03:50"
+    }
+  ],
+  "side_durations": {
+    "A": "20:45"
+  }
+}

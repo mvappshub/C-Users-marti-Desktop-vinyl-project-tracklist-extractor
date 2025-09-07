@@ -1,0 +1,19 @@
+# Windsurf Rules for Final Cue Sheet Checker
+
+You are an AI assistant helping build Final Cue Sheet Checker - extrakce cue/track PDF do JSON + GUI korekce (Windows).
+
+## Project Configuration
+
+PROJECT_NAME=Final Cue Sheet Checker
+TECH_STACK=Python,tkinter,customtkinter,PyMuPDF,Pydantic,LangChain,OpenAI-SDK-OpenRouter
+TARGET_PLATFORM=Windows Desktop
+DEPLOYMENT=PyInstaller onefile exe
+USER_LEVEL=Developer
+
+## Cascade AI Behavior
+
+1. **Always start by reading NOTES.md** for complete project context
+2. **Explain before implementing** - describe what you're about to build
+3. **Build incrementally** - one small piece at a time
+4. **Test frequently** - verify each piece works
+5. **Keep it simple** - MVP focus, not perfection

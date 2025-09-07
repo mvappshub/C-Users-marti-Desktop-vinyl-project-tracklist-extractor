@@ -1,0 +1,80 @@
+{
+  "source_file": "EQ'D VINYL PRODUCTION MASTER: 48kHz/24-bit WAV FILES",
+  "path_id": "720364",
+  "tracks": [
+    {
+      "title": "Stardust Synthesis",
+      "side": "A",
+      "position": 1,
+      "duration_seconds": 247,
+      "duration_formatted": "04:07"
+    },
+    {
+      "title": "Solar Flare Shuffle",
+      "side": "A",
+      "position": 2,
+      "duration_seconds": 277,
+      "duration_formatted": "04:37"
+    },
+    {
+      "title": "Interstellar Glues",
+      "side": "A",
+      "position": 3,
+      "duration_seconds": 210,
+      "duration_formatted": "03:30"
+    },
+    {
+      "title": "Gravity Funk",
+      "side": "A",
+      "position": 4,
+      "duration_seconds": 765,
+      "duration_formatted": "12:45"
+    },
+    {
+      "title": "Warm Drive Dream",
+      "side": "A",
+      "position": 5,
+      "duration_seconds": 195,
+      "duration_formatted": "03:15"
+    },
+    {
+      "title": "Lunar Lounge",
+      "side": "B",
+      "position": 1,
+      "duration_seconds": 117,
+      "duration_formatted": "01:57"
+    },
+    {
+      "title": "Quantum Quasar",
+      "side": "B",
+      "position": 2,
+      "duration_seconds": 206,
+      "duration_formatted": "03:26"
+    },
+    {
+      "title": "Galactic Maze",
+      "side": "B",
+      "position": 3,
+      "duration_seconds": 171,
+      "duration_formatted": "02:51"
+    },
+    {
+      "title": "Asteroid Blues",
+      "side": "B",
+      "position": 4,
+      "duration_seconds": 198,
+      "duration_formatted": "03:18"
+    },
+    {
+      "title": "Cosmic Horizons",
+      "side": "B",
+      "position": 5,
+      "duration_seconds": 265,
+      "duration_formatted": "04:25"
+    }
+  ],
+  "side_durations": {
+    "A": "00:48:00",
+    "B": "00:43:00"
+  }
+}

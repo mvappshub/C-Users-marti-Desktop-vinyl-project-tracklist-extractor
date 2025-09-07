@@ -1,0 +1,30 @@
+# Codex CLI config — OpenRouter profile (Windows-friendly)
+# See docs: config.md (profiles, model_providers, sandbox, approval)    
+# Default profile to use when Codex starts (can be overridden with --profile)
+profile = "openrouter"
+file_opener = "vscode"
+approval_policy = "untrusted"     # prompt before running non‑trusted commands
+sandbox_mode = "workspace-write"  # writable project dir; safer than disabling sandbox
+
+# Optional UI/verbosity toggles
+hide_agent_reasoning = false
+show_raw_agent_reasoning = false
+
+# Model defaults (you can override at CLI: --model, --model_provider)
+model = "openai/gpt-4o-mini"
+model_provider = "openrouter"
+
+# Register the OpenRouter provider (uses OpenAI chat-completions wire API)
+[model_providers.openrouter]
+name = "OpenRouter"
+base_url = "https://openrouter.ai/api/v1"
+env_key = "OPENROUTER_API_KEY"
+wire_api = "chat"
+
+# Example: tune environment handling for spawned shell commands (optional)
+[shell_environment_policy]
+inherit = "core"
+ignore_default_excludes = false
+exclude = ["AWS_*", "AZURE_*"]
+set = { CI = "1" }
+include_only = ["PATH", "HOME"]
