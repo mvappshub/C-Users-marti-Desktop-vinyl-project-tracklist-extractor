@@ -1,7 +1,7 @@
 import json
 import os
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Set
 
 # Minimalistická single-pass konfigurace (žádné OCR, žádné layout/rows multipassy).
 DEFAULT_SETTINGS: Dict[str, Any] = {
@@ -56,9 +56,75 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
 }
 
 
+# Only keys actually used by the app/UI (dot-paths)
+SCHEMA_ALLOWLIST: set[str] = {
+    # input
+    "input.default_dir",
+    # export
+    "export.default_dir",
+    "export.auto",
+    # extract
+    "extract.render_dpi",
+    "extract.max_side_px",
+    "extract.image_format",
+    "extract.jpeg_quality",
+    "extract.use_unsharp",
+    "extract.use_autocontrast",
+    # llm
+    "llm.base_url",
+    "llm.model",
+    "llm.temperature",
+    # prompts
+    "prompts.primary",
+    "prompts.user_instructions",
+    # ui
+    "ui.window_geometry",
+    "ui.base_font_family",
+    "ui.base_font_size",
+    "ui.heading_font_size",
+    "ui.treeview_row_height",
+    "ui.ui_update_interval_ms",
+}
+
+
+def _flatten_keys(d: Dict[str, Any], prefix: str = "") -> Set[str]:
+    out: Set[str] = set()
+    for k, v in d.items():
+        p = f"{prefix}.{k}" if prefix else k
+        if isinstance(v, dict):
+            out |= _flatten_keys(v, p)
+        else:
+            out.add(p)
+    return out
+
+
+def prune_unknown(settings: Dict[str, Any]) -> Dict[str, Any]:
+    """Return copy of settings pruned to SCHEMA_ALLOWLIST.
+
+    Keeps section structure; removes unknown leaves.
+    """
+
+    def _pr(d: Dict[str, Any], prefix: str = "") -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for k, v in d.items():
+            p = f"{prefix}.{k}" if prefix else k
+            if isinstance(v, dict):
+                sub = _pr(v, p)
+                if sub:  # keep non-empty sections
+                    out[k] = sub
+            else:
+                if p in SCHEMA_ALLOWLIST:
+                    out[k] = v
+        return out
+
+    return _pr(settings)
+
+
 class SettingsStore:
     def __init__(self, path: Path | str = "settings.json") -> None:
         self.path = Path(path)
+        # captured on last load/save for GUI audit logging
+        self.last_removed_keys: list[str] = []
 
     def ensure_exists(self) -> Dict[str, Any]:
         if not self.path.exists():
@@ -85,12 +151,29 @@ class SettingsStore:
                 encoding="utf-8",
             )
             data = DEFAULT_SETTINGS
-        return self._deep_merge(DEFAULT_SETTINGS, data)
+        merged = self._deep_merge(DEFAULT_SETTINGS, data)
+        before = _flatten_keys(merged)
+        pruned = prune_unknown(merged)
+        after = _flatten_keys(pruned)
+        removed = sorted(x for x in before - after)
+        self.last_removed_keys = removed
+        return pruned
 
     def save(self, settings: Dict[str, Any]) -> None:
+        # compare against current on-disk keys to report removed ones
+        try:
+            current = json.loads(self.path.read_text(encoding="utf-8"))
+        except Exception:
+            current = {}
+        prev_keys = _flatten_keys(current) if isinstance(current, dict) else set()
+
         merged = self._deep_merge(DEFAULT_SETTINGS, settings)
+        pruned = prune_unknown(merged)
+        new_keys = _flatten_keys(pruned)
+        self.last_removed_keys = sorted(x for x in prev_keys - new_keys)
+
         self.path.write_text(
-            json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8"
+            json.dumps(pruned, ensure_ascii=False, indent=2), encoding="utf-8"
         )
 
     def _deep_merge(

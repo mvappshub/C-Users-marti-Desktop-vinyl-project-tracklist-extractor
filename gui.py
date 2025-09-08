@@ -30,7 +30,7 @@ try:
 except Exception:
     pass
 
-from settings_store import SettingsStore
+from settings_store import SettingsStore, SCHEMA_ALLOWLIST
 from app import AppCore, PageResult
 
 WidgetRef = Tuple[str, Any, str, Any]  # (path, widget, kind, orig_type)
@@ -206,39 +206,11 @@ class AppGUI:
     def _build_files_and_settings_tab(self) -> None:
         outer = self.tab_settings
         outer.grid_columnconfigure(0, weight=1)
-        outer.grid_rowconfigure(1, weight=1)
-
-        # Files: minimalistické (bez velkého textboxu)
-        files_bar = ctk.CTkFrame(outer) if TK_BASE == "ctk" else ctk.Frame(outer)
-        files_bar.grid(row=0, column=0, sticky="ew", padx=8, pady=8)
-        files_bar.grid_columnconfigure(1, weight=1)
-
-        ttk.Label(files_bar, text="Directory with PDFs:").grid(
-            row=0, column=0, padx=6, pady=4, sticky="w"
-        )
-        self.ent_dir = (
-            ctk.CTkEntry(files_bar) if TK_BASE == "ctk" else ctk.Entry(files_bar)
-        )
-        self.ent_dir.grid(row=0, column=1, padx=6, pady=4, sticky="ew")
-        self.ent_dir.insert(0, str(self.settings["input"]["default_dir"]))
-
-        ttk.Label(files_bar, text="Add PDF path:").grid(
-            row=1, column=0, padx=6, pady=4, sticky="w"
-        )
-        self.ent_add = (
-            ctk.CTkEntry(files_bar) if TK_BASE == "ctk" else ctk.Entry(files_bar)
-        )
-        self.ent_add.grid(row=1, column=1, padx=6, pady=4, sticky="ew")
-        btn_add = (
-            ctk.CTkButton(files_bar, text="Add", command=self._add_path)
-            if TK_BASE == "ctk"
-            else ctk.Button(files_bar, text="Add", command=self._add_path)
-        )
-        btn_add.grid(row=1, column=2, padx=6, pady=4)
+        outer.grid_rowconfigure(0, weight=1)
 
         # Scrollable area pro settings
         container = ctk.CTkFrame(outer) if TK_BASE == "ctk" else ctk.Frame(outer)
-        container.grid(row=1, column=0, sticky="nsew", padx=8, pady=8)
+        container.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
         container.grid_columnconfigure(0, weight=1)
         container.grid_rowconfigure(0, weight=1)
 
@@ -346,16 +318,23 @@ class AppGUI:
             self.widgets.append((path, ent, "entry", orig_type))
             return row + 1
 
-        def walk(prefix: str, obj: Any, row: int) -> int:
-            if isinstance(obj, dict):
-                for k in sorted(obj.keys()):
-                    row = walk(f"{prefix}.{k}" if prefix else k, obj[k], row)
-                return row
-            else:
-                return add_field(prefix, obj, row)
+        def get_by_path(d: Dict[str, Any], path: str) -> Any:
+            cur: Any = d
+            for p in path.split("."):
+                if not isinstance(cur, dict):
+                    return None
+                cur = cur.get(p)
+            return cur
 
+        # Only render allowlisted keys, grouped by known sections
+        groups = ["input", "export", "extract", "llm", "prompts", "ui"]
         r = 0
-        r = walk("", self.settings, r)
+        for g in groups:
+            keys = [k for k in sorted(SCHEMA_ALLOWLIST) if k.startswith(f"{g}.")]
+            for path in keys:
+                val = get_by_path(self.settings, path)
+                if val is not None:
+                    r = add_field(path, val, r)
 
         btns = ctk.CTkFrame(host) if TK_BASE == "ctk" else ctk.Frame(host)
         btns.grid(row=r, column=0, columnspan=2, sticky="w", padx=8, pady=8)
@@ -380,7 +359,7 @@ class AppGUI:
 
     # ---------- Actions ----------
     def _scan_dir(self) -> None:
-        path = Path(self.ent_dir.get()).expanduser()
+        path = Path(self.settings.get("input", {}).get("default_dir", "")).expanduser()
         files = (
             sorted([p for p in path.glob("*.pdf")])
             if path.exists() and path.is_dir()
@@ -636,9 +615,10 @@ class AppGUI:
                     f"Error processing field {path}: {e}\n{traceback.format_exc()}"
                 )
 
-        s["input"]["default_dir"] = self.ent_dir.get()
-
         self.settings_store.save(s)
+        if getattr(self.settings_store, "last_removed_keys", []):
+            removed = self.settings_store.last_removed_keys
+            self._log(f"Removed {len(removed)} unused keys: [{', '.join(removed)}]")
         self.settings = s
         self.core.settings = s
         self._apply_ui_settings()
@@ -646,13 +626,11 @@ class AppGUI:
 
     def _reload_settings(self) -> None:
         self.settings = self.settings_store.load()
-        try:
-            self.ent_dir.delete(0, "end")
-            self.ent_dir.insert(0, self.settings["input"]["default_dir"])
-        except Exception:
-            self._log(
-                f"Failed to reload input directory into UI.\n{traceback.format_exc()}"
-            )
+        # If load pruned anything, persist and log audit
+        if getattr(self.settings_store, "last_removed_keys", []):
+            self.settings_store.save(self.settings)
+            removed = self.settings_store.last_removed_keys
+            self._log(f"Removed {len(removed)} unused keys: [{', '.join(removed)}]")
         self._log("Settings reloaded.")
 
     def _apply_ui_settings(self) -> None:

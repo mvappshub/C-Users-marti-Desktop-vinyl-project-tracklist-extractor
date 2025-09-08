@@ -59,3 +59,11 @@ logs/
 
 # Settings
 settings.json
+
+TECHNICAL_DOCUMENTATION.md
+README.md
+config.toml
+venv
+venv/
+exports/
+exports
