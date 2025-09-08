@@ -7,7 +7,7 @@ import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple, cast
+from typing import Any, Callable, Dict, List, Optional, Tuple, cast, DefaultDict
 
 try:
     # Pydantic je fajn mít, ale kvůli typům a lintům necháme app běžet i bez něj
@@ -25,7 +25,7 @@ except Exception:  # pragma: no cover
 
 
 try:
-    import fitz  # PyMuPDF
+    import fitz  # type: ignore[import-untyped]  # PyMuPDF
 except Exception:  # pragma: no cover
     fitz = None  # type: ignore
 
@@ -205,10 +205,11 @@ class AppCore:
                 }
             )
 
-        client = OpenAI(base_url=base_url, api_key=api_key)
-        resp = client.chat.completions.create(
+        client: Any = OpenAI(base_url=base_url, api_key=api_key)
+        messages: Any = [{"role": "user", "content": parts}]
+        resp: Any = client.chat.completions.create(
             model=model,
-            messages=[{"role": "user", "content": parts}],  # type: ignore[arg-type]
+            messages=messages,
             temperature=temperature,
         )
         return resp.choices[0].message.content or ""
@@ -324,7 +325,7 @@ class AppCore:
     def _side_totals(self, tracks: List[Dict[str, Any]]) -> Dict[str, str]:
         from collections import defaultdict
 
-        acc = defaultdict(int)
+        acc: DefaultDict[str, int] = defaultdict(int)
         for t in tracks:
             s = (t.get("side") or "").strip()
             if s:
@@ -369,7 +370,7 @@ class AppCore:
                 }
                 # validace pydanticem (pokud k dispozici)
                 try:
-                    valid = ExportModel(**payload)
+                    valid = cast(Any, ExportModel)(**cast(Dict[str, Any], payload))
                     payload = json.loads(cast(Any, valid).model_dump_json())  # type: ignore
                 except Exception:
                     pass
@@ -399,7 +400,7 @@ class AppCore:
             "side_durations": self._side_totals(agg_tracks),
         }
         try:
-            valid = ExportModel(**final_payload)
+            valid = cast(Any, ExportModel)(**cast(Dict[str, Any], final_payload))
             final_payload = json.loads(cast(Any, valid).model_dump_json())  # type: ignore
         except Exception:
             pass
