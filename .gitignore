@@ -67,3 +67,10 @@ venv
 venv/
 exports/
 exports
+# project runtime/output
+/data/
+/exports/
+/docs/
+*.pdf
+*.json
+
