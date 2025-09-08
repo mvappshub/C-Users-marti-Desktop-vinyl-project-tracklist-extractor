@@ -93,7 +93,13 @@ class AppGUI:
         self.btn_export = ctk.CTkButton(bar, text="Export JSON", command=self._export_selected) if TK_BASE == "ctk" else ctk.Button(bar, text="Export JSON", command=self._export_selected)
         self.btn_export.grid(row=0, column=3, padx=8)
 
-        # (K2 will add a visible status label here)
+        # Status label (visible run feedback)
+        try:
+            self.status_var = ctk.StringVar(value="Idle")  # type: ignore[attr-defined]
+        except Exception:
+            self.status_var = None  # type: ignore[assignment]
+        self.lbl_status = (ctk.CTkLabel(bar, textvariable=self.status_var) if TK_BASE == "ctk" else ctk.Label(bar, textvariable=self.status_var)) if self.status_var is not None else (ctk.CTkLabel(bar, text="Idle") if TK_BASE == "ctk" else ctk.Label(bar, text="Idle"))
+        self.lbl_status.grid(row=0, column=5, padx=(8, 0), sticky="e")
 
         self.txt_ribbon = ctk.CTkTextbox(frm, height=44) if TK_BASE == "ctk" else ctk.Text(frm, height=2)
         self.txt_ribbon.grid(row=1, column=0, sticky="ew", padx=8, pady=(4,6))
@@ -255,8 +261,9 @@ class AppGUI:
         if not self.selected_files:
             self._log("No PDFs to analyze."); return
 
-        # immediately disable controls in UI thread
+        # immediately disable controls in UI thread + show status
         self._set_busy_ui(True)
+        self.ui_queue.put(("status", "Analyzing…"))
 
         def worker():
             try:
@@ -474,9 +481,21 @@ class AppGUI:
                 elif kind == "results_update":
                     fname, res = payload
                     self._update_overview_row(fname, res)
+                elif kind == "status":
+                    (text,) = payload
+                    try:
+                        if hasattr(self, "status_var") and self.status_var is not None:
+                            self.status_var.set(str(text))  # type: ignore[call-arg]
+                    except Exception:
+                        pass
                 elif kind == "analysis_done":
                     # flip busy flag and re-enable controls
                     self._set_busy_ui(False)
+                    try:
+                        if hasattr(self, "status_var") and self.status_var is not None:
+                            self.status_var.set("Idle")  # type: ignore[call-arg]
+                    except Exception:
+                        pass
         except queue.Empty:
             pass
         finally:
