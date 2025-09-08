@@ -6,6 +6,7 @@ import threading
 import time
 import queue
 import json
+from collections import deque
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -69,6 +70,8 @@ class AppGUI:
         self.page_results: Dict[str, List[PageResult]] = {}
         self.rows_all: List[Dict[str, Any]] = []
         self.is_busy: bool = False
+        # Keep last 1–2 ribbon messages in memory to avoid widget reads
+        self.ribbon_lines = deque(maxlen=2)
         self.ui_queue: "queue.Queue" = queue.Queue()
         self.root.after(self.settings["ui"]["ui_update_interval_ms"], self._process_ui_queue)
         self.nb.select(self.tab_results)
@@ -474,10 +477,10 @@ class AppGUI:
                         self.txt_log.insert("end", line); self.txt_log.see("end")
                     try:
                         if hasattr(self, "txt_ribbon"):
+                            # Update ribbon from in-memory deque (no full read)
+                            self.ribbon_lines.append(line.strip())
+                            text = "\n".join([l for l in self.ribbon_lines if l])
                             self.txt_ribbon.configure(state="normal")
-                            current = (self.txt_ribbon.get("1.0","end").strip()+"\n"+line.strip()).strip()
-                            lines = [ln for ln in current.splitlines() if ln]
-                            text = "\n".join(lines[-2:])
                             self.txt_ribbon.delete("1.0","end"); self.txt_ribbon.insert("end", text)
                             self.txt_ribbon.see("end"); self.txt_ribbon.configure(state="disabled")
                     except Exception:
