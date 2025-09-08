@@ -165,11 +165,15 @@ class AppGUI:
         vscroll = ttk.Scrollbar(container, orient="vertical", command=self.settings_canvas.yview)
         vscroll.grid(row=0, column=1, sticky="ns")
         self.settings_canvas.configure(yscrollcommand=vscroll.set)
-        self.settings_canvas.bind_all("<MouseWheel>", lambda e: self.settings_canvas.yview_scroll(-1 if e.delta>0 else 1, "units"))
+        # Scope wheel scrolling only to the settings canvas
+        self.settings_canvas.bind("<MouseWheel>", lambda e: self.settings_canvas.yview_scroll(-1 if e.delta > 0 else 1, "units"))
 
         self.settings_inner = ctk.CTkFrame(self.settings_canvas) if TK_BASE == "ctk" else ctk.Frame(self.settings_canvas)
-        self.settings_canvas.create_window((0, 0), window=self.settings_inner, anchor="nw")
+        # Keep a handle to the inner window so we can set its width to canvas
+        self._settings_inner_win = self.settings_canvas.create_window((0, 0), window=self.settings_inner, anchor="nw")
         self.settings_inner.bind("<Configure>", lambda e: self.settings_canvas.configure(scrollregion=self.settings_canvas.bbox("all")))
+        # Make inner frame match canvas width to avoid large white space
+        self.settings_canvas.bind("<Configure>", lambda e: self.settings_canvas.itemconfigure(self._settings_inner_win, width=self.settings_canvas.winfo_width()))
 
         self._build_settings_form(self.settings_inner)
 
