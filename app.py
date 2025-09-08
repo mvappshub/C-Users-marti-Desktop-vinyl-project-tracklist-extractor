@@ -1,23 +1,28 @@
+# -*- coding: utf-8 -*-
+from __future__ import annotations
+
 import io
 import json
-import os
+import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 
 try:
-    from pydantic import BaseModel, Field, ValidationError, validator
+    # Pydantic je fajn mít, ale kvůli typům a lintům necháme app běžet i bez něj
+    from pydantic import BaseModel, Field, ValidationError, field_validator  # type: ignore
 except Exception:  # pragma: no cover
     BaseModel = object  # type: ignore
-    def Field(*args, **kwargs):  # type: ignore
+
+    def Field(*_a, **_k):  # type: ignore
         return None
-    class ValidationError(Exception):
-        pass
-    def validator(*args, **kwargs):  # type: ignore
-        def wrap(fn):
-            return fn
-        return wrap
+
+    ValidationError = Exception  # type: ignore
+
+    def field_validator(*_a, **_k):  # type: ignore
+        return lambda fn: fn  # type: ignore
+
 
 try:
     import fitz  # PyMuPDF
@@ -25,7 +30,7 @@ except Exception:  # pragma: no cover
     fitz = None  # type: ignore
 
 try:
-    from PIL import Image
+    from PIL import Image, ImageFilter, ImageOps
 except Exception:  # pragma: no cover
     Image = None  # type: ignore
 
@@ -37,7 +42,7 @@ except Exception:  # pragma: no cover
 from settings_store import SettingsStore, get_api_key_from_env
 
 
-# ---------------- Pydantic export schema -----------------
+# ---------- Pydantic schema (bezpečné i když Pydantic není k dispozici) ----------
 class Track(BaseModel):  # type: ignore[misc]
     title: str
     side: str
@@ -45,14 +50,17 @@ class Track(BaseModel):  # type: ignore[misc]
     duration_seconds: int = Field(ge=0)  # type: ignore[call-arg]
     duration_formatted: str
 
-    @validator("duration_formatted")  # type: ignore[misc]
-    def mmss(cls, v):
+    @field_validator("duration_formatted", mode="after")  # type: ignore[misc]
+    @classmethod
+    def _validate_mmss(cls, v: str) -> str:
         if not isinstance(v, str) or ":" not in v:
             raise ValueError("duration must be MM:SS")
         mm, ss = v.split(":", 1)
-        if not mm.isdigit() or not ss.isdigit():
-            raise ValueError("duration must be MM:SS digits")
-        return v
+        if not (mm.isdigit() and ss.isdigit()):
+            raise ValueError("duration must be digits")
+        if int(ss) >= 60:
+            raise ValueError("seconds must be < 60")
+        return f"{int(mm):02d}:{int(ss):02d}"
 
 
 class ExportModel(BaseModel):  # type: ignore[misc]
@@ -62,7 +70,7 @@ class ExportModel(BaseModel):  # type: ignore[misc]
     side_durations: Dict[str, str]
 
 
-# ---------------- Utility / logging -----------------
+# ---------- Utils / logging ----------
 LogFn = Callable[[str], None]
 
 
@@ -83,7 +91,24 @@ def to_data_url(pil_image: Any, fmt: str = "PNG", quality: int = 85) -> str:
     return f"data:image/{fmt.lower()};base64,{base64.b64encode(b64).decode('ascii')}"
 
 
-# ---------------- Core orchestrator -----------------
+def enhance_gray(img):
+    g = img.convert("L")
+    g = g.filter(ImageFilter.UnsharpMask(radius=1.2, percent=160, threshold=3))
+    g = ImageOps.autocontrast(g, cutoff=1)
+    return g
+
+
+def norm_nfkc(s: str) -> str:
+    try:
+        import unicodedata as ud
+
+        s = ud.normalize("NFKC", s)
+    except Exception:
+        pass
+    return s.replace("\u00ad", "").strip()  # soft hyphen pryč
+
+
+# ---------- Page result ----------
 @dataclass
 class PageResult:
     page_index: int
@@ -93,214 +118,335 @@ class PageResult:
     export: Optional[Dict[str, Any]] = None
 
 
+# ---------- Core (single-pass extractor) ----------
 class AppCore:
-    def __init__(self, settings_store: Optional[SettingsStore] = None, log_sink: LogFn = default_log_sink) -> None:
+    def __init__(
+        self,
+        settings_store: Optional[SettingsStore] = None,
+        log_sink: LogFn = default_log_sink,
+    ) -> None:
         self.settings_store = settings_store or SettingsStore()
         self.settings = self.settings_store.ensure_exists()
         self.log = log_sink
 
-    # --------- PDF -> PIL Images ---------
-    def render_pdf(self, pdf_path: Path) -> List[Any]:
+    # --- helpers na čtení settings s defaulty (fix pro Pylance Any|None) ---
+    def _s_int(self, path: str, default: int) -> int:
+        cur: Any = self.settings
+        for p in path.split("."):
+            cur = (cur or {}).get(p) if isinstance(cur, dict) else None
+        try:
+            return int(cur) if cur is not None else default
+        except Exception:
+            return default
+
+    def _s_str(self, path: str, default: str) -> str:
+        cur: Any = self.settings
+        for p in path.split("."):
+            cur = (cur or {}).get(p) if isinstance(cur, dict) else None
+        return str(cur) if cur not in (None, "") else default
+
+    def _s_bool(self, path: str, default: bool) -> bool:
+        cur: Any = self.settings
+        for p in path.split("."):
+            cur = (cur or {}).get(p) if isinstance(cur, dict) else None
+        return bool(cur) if cur is not None else default
+
+    # ---- PDF → image (single render) ----
+    def _limit_image_size(self, img: Any, max_side: int) -> Any:
+        w, h = img.size
+        scale = min(1.0, float(max_side) / float(max(w, h)))
+        if scale < 1.0:
+            img = img.resize((int(w * scale), int(h * scale)))
+        return img
+
+    def render_pdf_images(self, pdf_path: Path) -> List[Any]:
         if fitz is None:
             raise RuntimeError("PyMuPDF (fitz) is not installed")
         if Image is None:
             raise RuntimeError("Pillow is not installed")
 
-        dpi = int(self.settings.get("extract", {}).get("dpi", 350))
-        max_side = int(self.settings.get("extract", {}).get("max_side_px", 2000))
-        images: List[Any] = []
+        dpi = self._s_int("extract.render_dpi", 380)
+        max_side = self._s_int("extract.max_side_px", 2000)
+        use_unsharp = self._s_bool("extract.use_unsharp", True)
+        use_autocontrast = self._s_bool("extract.use_autocontrast", True)
+
         doc = fitz.open(str(pdf_path))
+        out: List[Any] = []
         for page in doc:
-            pix = page.get_pixmap(dpi=dpi)
+            # Pylance někdy nezná get_pixmap → ignorujeme typy (runtime OK)
+            pix = page.get_pixmap(dpi=dpi)  # type: ignore[attr-defined]
             img = Image.open(io.BytesIO(pix.tobytes("png")))
             img = self._limit_image_size(img, max_side)
-            images.append(img)
-        return images
+            if use_unsharp or use_autocontrast:
+                img = enhance_gray(img)
+            out.append(img)
+        return out
 
-    def _limit_image_size(self, img: Any, max_side: int) -> Any:
-        w, h = img.size
-        scale = min(1.0, float(max_side) / float(max(w, h)))
-        if scale < 1.0:
-            nw, nh = int(w * scale), int(h * scale)
-            img = img.resize((nw, nh))
-        return img
-
-    # --------- LLM call via OpenRouter (OpenAI SDK) ---------
-    def call_openrouter_vision(self, images: List[Any]) -> str:
+    # ---- VLM call (STRICT JSON) ----
+    def _call_vlm_raw(self, prompt: str, images: List[Any]) -> str:
         if OpenAI is None:
             raise RuntimeError("openai SDK is not installed")
-
-        base_url = str(self.settings.get("llm", {}).get("base_url"))
-        model = str(self.settings.get("llm", {}).get("model"))
-        temperature = float(self.settings.get("llm", {}).get("temperature", 0.0))
-        prompt = str(self.settings.get("prompt_template", ""))
         api_key = get_api_key_from_env()
         if not api_key:
             raise RuntimeError("Missing OPENROUTER_API_KEY in environment/.env")
 
-        fmt = str(self.settings.get("extract", {}).get("image_format", "jpeg")).upper()
-        jpeg_q = int(self.settings.get("extract", {}).get("jpeg_quality", 85))
+        base_url = self._s_str("llm.base_url", "https://openrouter.ai/api/v1")
+        model = self._s_str("llm.model", "openai/gpt-4o-mini")
+        temperature = float(self._s_str("llm.temperature", "0.0"))
+        fmt = self._s_str("extract.image_format", "jpeg").upper()
+        jpeg_q = self._s_int("extract.jpeg_quality", 85)
 
         parts: List[Dict[str, Any]] = [{"type": "text", "text": prompt}]
         for im in images:
-            url = to_data_url(im, fmt=fmt, quality=jpeg_q)
-            parts.append({"type": "image_url", "image_url": {"url": url}})
+            parts.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": to_data_url(im, fmt=fmt, quality=jpeg_q)},
+                }
+            )
 
         client = OpenAI(base_url=base_url, api_key=api_key)
-        try:
-            resp = client.chat.completions.create(
-                model=model,
-                messages=[{"role": "user", "content": parts}],
-                temperature=temperature,
-            )
-            content = resp.choices[0].message.content or ""
-            return content
-        except Exception as e:
-            raise RuntimeError(f"OpenRouter request failed: {e}")
+        resp = client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": parts}],  # type: ignore[arg-type]
+            temperature=temperature,
+        )
+        return resp.choices[0].message.content or ""
 
-    # --------- JSON parse + Pydantic validate + repair loop ---------
-    def parse_and_validate(self, raw_text: str) -> Dict[str, Any]:
-        # First attempt: strict JSON parse
-        data, err = self._try_parse_json(raw_text)
-        if err:
-            self.log(f"JSON parse failed, attempting repair: {err}")
-            repaired = self._json_repair_heuristics(raw_text)
-            data, err = self._try_parse_json(repaired)
-        if err:
-            raise ValueError(f"JSON parsing failed after repair: {err}")
-
-        # Validate with pydantic; if fails, attempt a minimal type coercion
-        try:
-            model = ExportModel(**data)  # type: ignore[arg-type]
-            dump = getattr(model, "model_dump_json", None)
-            if callable(dump):
-                return json.loads(dump())
-            return json.loads(model.json())  # type: ignore[attr-defined]
-        except ValidationError as ve:
-            self.log(f"Validation error, attempting gentle coercion: {ve}")
-            coerced = self._coerce_types(data)
-            model = ExportModel(**coerced)  # may still raise
-            dump = getattr(model, "model_dump_json", None)
-            if callable(dump):
-                return json.loads(dump())
-            return json.loads(model.json())  # type: ignore[attr-defined]
-
-    def _try_parse_json(self, text: str) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
+    def _try_parse_json(
+        self, text: str
+    ) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
         try:
             return json.loads(text), None
         except Exception as e:
-            # attempt to extract first {...} block
-            start = text.find("{")
-            end = text.rfind("}")
+            start, end = text.find("{"), text.rfind("}")
             if 0 <= start < end:
-                snippet = text[start : end + 1]
                 try:
-                    return json.loads(snippet), None
+                    return json.loads(text[start : end + 1]), None
                 except Exception as e2:
                     return None, str(e2)
             return None, str(e)
 
-    def _json_repair_heuristics(self, text: str) -> str:
-        # remove markdown fencing and hints
-        cleaned = text.strip()
-        if cleaned.startswith("```"):
-            cleaned = cleaned.lstrip("`")
-        if cleaned.endswith("```"):
-            cleaned = cleaned.rstrip("`")
-        cleaned = cleaned.replace("\r", "")
-        # Drop trailing commas in objects/arrays naive fix
-        cleaned = cleaned.replace(",}\n", "}\n").replace(",}", "}").replace(",]", "]")
-        return cleaned
+    def _json_repair(self, text: str) -> str:
+        t = text.strip().lstrip("`").rstrip("`").replace("\r", "")
+        return t.replace(",}\n", "}\n").replace(",}", "}").replace(",]", "]")
 
-    def _coerce_types(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        out = dict(data)
-        tracks = out.get("tracks")
-        if isinstance(tracks, list):
-            for t in tracks:
-                if isinstance(t, dict):
-                    if "position" in t and isinstance(t["position"], str) and t["position"].isdigit():
-                        t["position"] = int(t["position"])
-                    if "duration_seconds" in t and isinstance(t["duration_seconds"], str) and t["duration_seconds"].isdigit():
-                        t["duration_seconds"] = int(t["duration_seconds"])
-        return out
+    def call_vlm_json(self, prompt: str, images: List[Any]) -> Dict[str, Any]:
+        raw = self._call_vlm_raw(prompt, images)
+        data, err = self._try_parse_json(raw)
+        if err:
+            data, err = self._try_parse_json(self._json_repair(raw))
+        if err or not isinstance(data, dict):
+            raise ValueError(f"VLM JSON parse failed: {err or 'invalid structure'}")
+        return data
 
-    # --------- Public pipeline ---------
+    # ---- Consolidation / validation ----
+    def _mmss_pair(self, s: str | None) -> Optional[Tuple[str, int]]:
+        if not s:
+            return None
+        s = norm_nfkc(s)
+        m = re.search(r"(\d{1,2})\s*[:m]\s*([0-5]\d)", s)
+        if not m:
+            return None
+        mm, ss = int(m.group(1)), int(m.group(2))
+        return (f"{mm:02d}:{ss:02d}", mm * 60 + ss)
+
+    def _consolidate(self, raw: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        seen = set()
+        for t in raw:
+            title = norm_nfkc(str(t.get("title", "")))
+            if not title:
+                continue
+            side = str(t.get("side", "")).strip().upper()
+            pos = t.get("position")
+
+            # umíme vytáhnout "A1" z úvodu titulku
+            if not side or not pos:
+                m = re.match(r"^\s*([A-D])\s*[-\.]?\s*(\d{1,2})\b", title, flags=re.I)
+                if m:
+                    side = side or m.group(1).upper()
+                    if not pos:
+                        try:
+                            pos = int(m.group(2))
+                        except Exception:
+                            pass
+
+            # čas
+            d = self._mmss_pair(
+                str(t.get("duration_formatted") or t.get("duration") or "")
+            )
+            if not d:
+                continue
+            d_fmt, d_sec = d
+
+            # typy/renumerace
+            if isinstance(pos, str) and pos.isdigit():
+                pos = int(pos)
+            pos = pos if isinstance(pos, int) and pos > 0 else 0
+
+            key = (title.lower(), side, d_fmt)
+            if key in seen:
+                continue
+            seen.add(key)
+
+            out.append(
+                {
+                    "title": title,
+                    "side": side or "",
+                    "position": pos,
+                    "duration_seconds": int(d_sec),
+                    "duration_formatted": d_fmt,
+                }
+            )
+
+        # per-side pořadí 1..n
+        by_side: Dict[str, List[Dict[str, Any]]] = {}
+        for t in out:
+            by_side.setdefault(t["side"], []).append(t)
+
+        final: List[Dict[str, Any]] = []
+        for s, tr in by_side.items():
+            tr = sorted(
+                tr,
+                key=lambda x: (x["position"] if x["position"] > 0 else 999, x["title"]),
+            )
+            need_fix = (len([x for x in tr if x["position"] > 0]) != len(tr)) or (
+                len({x["position"] for x in tr if x["position"] > 0})
+                != len([x for x in tr if x["position"] > 0])
+            )
+            if need_fix:
+                for i, x in enumerate(tr, start=1):
+                    x["position"] = i
+            final.extend(tr)
+        return final
+
+    def _side_totals(self, tracks: List[Dict[str, Any]]) -> Dict[str, str]:
+        from collections import defaultdict
+
+        acc = defaultdict(int)
+        for t in tracks:
+            s = (t.get("side") or "").strip()
+            if s:
+                acc[s] += int(t.get("duration_seconds", 0) or 0)
+        return {s: f"{sec//60:02d}:{sec%60:02d}" for s, sec in acc.items()}
+
+    # ---- Public pipeline (SINGLE PASS per PAGE → agregace do jednoho výsledku za soubor) ----
     def analyze_pdf(self, pdf_path: Path) -> List[PageResult]:
-        start_all = time.perf_counter()
+        t_all = time.perf_counter()
         try:
-            images = self.render_pdf(pdf_path)
+            images = self.render_pdf_images(pdf_path)
         except Exception as e:
-            return [PageResult(page_index=-1, success=False, duration_s=0.0, error=f"render error: {e}")]
+            return [
+                PageResult(
+                    page_index=-1,
+                    success=False,
+                    duration_s=0.0,
+                    error=f"render error: {e}",
+                )
+            ]
 
+        primary_prompt = self._s_str("prompts.primary", "")
+        extra = self._s_str("prompts.user_instructions", "")
+        if extra:
+            primary_prompt = primary_prompt.rstrip() + "\n" + extra
+
+        all_tracks: List[Dict[str, Any]] = []
+        pages_ok = 0
         page_results: List[PageResult] = []
-        for idx, img in enumerate(images):
+
+        for i, im in enumerate(images):
             t0 = time.perf_counter()
             try:
-                text = self.call_openrouter_vision([img])
-                data = self.parse_and_validate(text)
+                jd = self.call_vlm_json(primary_prompt, [im])
+                raw = list(jd.get("tracks", []) or [])
+                cons = self._consolidate(raw)
+                payload = {
+                    "source_file": pdf_path.name,
+                    "path_id": f"{pdf_path.name}#page{i+1}",
+                    "tracks": cons,
+                    "side_durations": self._side_totals(cons),
+                }
+                # validace pydanticem (pokud k dispozici)
+                try:
+                    valid = ExportModel(**payload)
+                    payload = json.loads(cast(Any, valid).model_dump_json())  # type: ignore
+                except Exception:
+                    pass
+
                 dur = time.perf_counter() - t0
-                page_results.append(PageResult(page_index=idx, success=True, duration_s=dur, export=data))
+                page_results.append(
+                    PageResult(
+                        page_index=i, success=True, duration_s=dur, export=payload
+                    )
+                )
+                all_tracks.extend(cons)
+                pages_ok += 1
             except Exception as e:
                 dur = time.perf_counter() - t0
-                page_results.append(PageResult(page_index=idx, success=False, duration_s=dur, error=str(e)))
-        total = time.perf_counter() - start_all
-        self.log(f"Processed {pdf_path.name} in {total:.1f}s, pages={len(images)}")
-        return page_results
+                page_results.append(
+                    PageResult(
+                        page_index=i, success=False, duration_s=dur, error=str(e)
+                    )
+                )
 
-    # --------- Export helpers ---------
-    def export_json(self, data: Dict[str, Any], out_path: Path) -> None:
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        # agregovaný výsledek za celé PDF (to používá GUI + export)
+        agg_tracks = self._consolidate(all_tracks)
+        final_payload = {
+            "source_file": pdf_path.name,
+            "path_id": f"{pdf_path.name}#ALL",
+            "tracks": agg_tracks,
+            "side_durations": self._side_totals(agg_tracks),
+        }
+        try:
+            valid = ExportModel(**final_payload)
+            final_payload = json.loads(cast(Any, valid).model_dump_json())  # type: ignore
+        except Exception:
+            pass
 
+        self.log(
+            f"Processed {pdf_path.name} in {time.perf_counter()-t_all:.1f}s, sides={sorted(set((t.get('side') or '').strip() for t in agg_tracks if (t.get('side') or '').strip()))}, tracks={len(agg_tracks)}"
+        )
+
+        # vrátíme jediný PageResult, aby GUI dělalo 1 řádek na stranu desky (ne na stránku PDF)
+        return [
+            PageResult(
+                page_index=0,
+                success=True,
+                duration_s=time.perf_counter() - t_all,
+                export=final_payload,
+            )
+        ]
+
+    # ---- Export helpers (po stranách desky) ----
     def export_results(self, pdf_path: Path, results: List[PageResult]) -> List[Path]:
-        out_dir = Path(self.settings.get("export", {}).get("default_dir", "exports"))
+        out_dir = Path(self.settings["export"]["default_dir"])
+        out_dir.mkdir(parents=True, exist_ok=True)
         written: List[Path] = []
-        for r in results:
-            if r.success and r.export:
-                out_path = out_dir / f"{pdf_path.stem}_page{r.page_index+1}.json"
-                self.export_json(r.export, out_path)
-                written.append(out_path)
+
+        # čekáme jediný agregát
+        agg = next((r for r in results if r.success and r.export), None)
+        if not agg or not agg.export:
+            return written
+
+        export = agg.export
+        tracks = export.get("tracks", []) or []
+        by_side: Dict[str, List[Dict[str, Any]]] = {}
+        for t in tracks:
+            s = (t.get("side") or "").strip() or "?"
+            by_side.setdefault(s, []).append(t)
+
+        for side, items in by_side.items():
+            payload = {
+                "source_file": pdf_path.name,
+                "path_id": f"{pdf_path.name}#Side_{side}",
+                "tracks": items,
+                "side_durations": {side: self._side_totals(items).get(side, "00:00")},
+            }
+            p = out_dir / f"{pdf_path.stem}_Side_{side}.json"
+            p.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            written.append(p)
+
         return written
-
-
-# ---------------- Simple CLI entry for manual run -----------------
-def main() -> None:  # pragma: no cover
-    from dotenv import load_dotenv
-    load_dotenv()  # load .env for OPENROUTER_API_KEY
-
-    ss = SettingsStore()
-    ss.ensure_exists()
-    core = AppCore(ss)
-
-    # Minimal inline CLI: user can pass a folder path via env or default current
-    input_dir = os.getenv("FCS_INPUT_DIR", ".")
-    base = Path(input_dir)
-    if not base.exists():
-        print(f"Input directory not found: {base}")
-        return
-    pdfs = sorted([p for p in base.glob("*.pdf")])
-    if not pdfs:
-        print("No PDFs found. Set FCS_INPUT_DIR or drop PDFs next to app.py.")
-        return
-
-    for pdf in pdfs:
-        results = core.analyze_pdf(pdf)
-        # Export JSONs per successful page
-        written = core.export_results(pdf, results)
-        # Detailed log
-        times = [r.duration_s for r in results if r.success]
-        p50 = sorted(times)[int(0.5 * (len(times) - 1))] if times else 0.0
-        p95 = sorted(times)[int(0.95 * (len(times) - 1))] if times else 0.0
-        for r in results:
-            status = "OK" if r.success else f"ERR: {r.error}"
-            print(f"  page {r.page_index+1}: {status} in {r.duration_s:.2f}s")
-        ok = sum(1 for r in results if r.success)
-        print(f"{pdf.name}: {ok}/{len(results)} pages OK | p50={p50:.2f}s p95={p95:.2f}s")
-        if written:
-            print("  Exported:")
-            for p in written:
-                print(f"    {p}")
-
-
-if __name__ == "__main__":  # pragma: no cover
-    main()
