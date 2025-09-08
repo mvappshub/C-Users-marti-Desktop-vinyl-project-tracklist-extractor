@@ -7,6 +7,7 @@ import time
 import queue
 import json
 from collections import deque
+import traceback
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -581,9 +582,23 @@ class AppGUI:
                 elif kind == "entry":
                     raw = widget.get()
                     if orig_type == "int":
-                        val = int(raw)
+                        try:
+                            val = int(raw)
+                        except (TypeError, ValueError) as e:
+                            self._highlight_error(widget)
+                            self._log(
+                                f"Invalid integer for {path}: {e}\n{traceback.format_exc()}"
+                            )
+                            continue
                     elif orig_type == "float":
-                        val = float(raw)
+                        try:
+                            val = float(raw)
+                        except (TypeError, ValueError) as e:
+                            self._highlight_error(widget)
+                            self._log(
+                                f"Invalid float for {path}: {e}\n{traceback.format_exc()}"
+                            )
+                            continue
                     else:
                         val = str(raw)
                 elif kind == "text":
@@ -598,14 +613,28 @@ class AppGUI:
                         if TK_BASE == "ctk"
                         else widget.get("1.0", "end").strip()
                     )
-                    val = (
-                        json.loads(raw) if raw else ([] if orig_type == "list" else {})
-                    )
+                    try:
+                        val = (
+                            json.loads(raw)
+                            if raw
+                            else ([] if orig_type == "list" else {})
+                        )
+                    except json.JSONDecodeError as e:
+                        self._highlight_error(widget)
+                        self._log(
+                            f"Invalid JSON for {path}: {e}\n{traceback.format_exc()}"
+                        )
+                        continue
                 else:
                     continue
                 set_by_path(s, path, val)
             except Exception as e:
-                self._log(f"Invalid value for {path}: {e}")
+                # Catch-all with traceback and best-effort highlight
+                if kind in ("entry", "text", "json"):
+                    self._highlight_error(widget)
+                self._log(
+                    f"Error processing field {path}: {e}\n{traceback.format_exc()}"
+                )
 
         s["input"]["default_dir"] = self.ent_dir.get()
 
@@ -621,7 +650,9 @@ class AppGUI:
             self.ent_dir.delete(0, "end")
             self.ent_dir.insert(0, self.settings["input"]["default_dir"])
         except Exception:
-            pass
+            self._log(
+                f"Failed to reload input directory into UI.\n{traceback.format_exc()}"
+            )
         self._log("Settings reloaded.")
 
     def _apply_ui_settings(self) -> None:
@@ -666,7 +697,7 @@ class AppGUI:
                             self.txt_ribbon.see("end")
                             self.txt_ribbon.configure(state="disabled")
                     except Exception:
-                        pass
+                        self._log(f"Ribbon update failed.\n{traceback.format_exc()}")
                 elif kind == "results_update":
                     fname, res = payload
                     self._update_overview_row(fname, res)
@@ -676,7 +707,7 @@ class AppGUI:
                         if hasattr(self, "status_var") and self.status_var is not None:
                             self.status_var.set(str(text))  # type: ignore[call-arg]
                     except Exception:
-                        pass
+                        self._log(f"Status update failed.\n{traceback.format_exc()}")
                 elif kind == "analysis_done":
                     # flip busy flag and re-enable controls
                     self._set_busy_ui(False)
@@ -684,13 +715,68 @@ class AppGUI:
                         if hasattr(self, "status_var") and self.status_var is not None:
                             self.status_var.set("Idle")  # type: ignore[call-arg]
                     except Exception:
-                        pass
+                        self._log(f"Status reset failed.\n{traceback.format_exc()}")
         except queue.Empty:
             pass
         finally:
             self.root.after(
                 self.settings["ui"]["ui_update_interval_ms"], self._process_ui_queue
             )
+
+    # ---------- UI helpers ----------
+    def _highlight_error(self, widget: Any | None) -> None:
+        """Visually highlight a widget with an error, then restore.
+
+        - Tk widgets: change background color briefly.
+        - CTk widgets: try border_color or fg_color, best-effort.
+        """
+        if widget is None:
+            return
+        try:
+            if TK_BASE == "tk":
+                try:
+                    orig = widget.cget("background")
+                    widget.configure(background="#ffe5e5")
+                    self.root.after(1200, lambda: widget.configure(background=orig))
+                except Exception:
+                    pass
+            else:
+                restored: dict[str, Any] = {}
+                try:
+                    try:
+                        restored["border_color"] = widget.cget("border_color")  # type: ignore[call-arg]
+                    except Exception:
+                        pass
+                    try:
+                        widget.configure(border_color="#ff6666")  # type: ignore[call-arg]
+                    except Exception:
+                        try:
+                            restored["fg_color"] = widget.cget("fg_color")  # type: ignore[call-arg]
+                        except Exception:
+                            pass
+                        try:
+                            widget.configure(fg_color="#271111")  # type: ignore[call-arg]
+                        except Exception:
+                            pass
+
+                    def _restore() -> None:
+                        try:
+                            if "border_color" in restored:
+                                widget.configure(border_color=restored["border_color"])  # type: ignore[call-arg]
+                            if "fg_color" in restored:
+                                widget.configure(fg_color=restored["fg_color"])  # type: ignore[call-arg]
+                        except Exception:
+                            pass
+
+                    self.root.after(1200, _restore)
+                except Exception:
+                    pass
+            try:
+                widget.focus_set()
+            except Exception:
+                pass
+        except Exception:
+            pass
 
     def run(self) -> None:
         self.root.mainloop()
