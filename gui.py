@@ -9,11 +9,46 @@ import json
 from collections import deque
 import traceback
 from pathlib import Path
+import os
 from typing import Any, Dict, List, Tuple
+from settings_store import SettingsStore, SCHEMA_ALLOWLIST
+from app import AppCore, PageResult, AggregatedResult
+
+# Optional Windows styling library (pywinstyles): prefer installed, fallback to vendored
+try:
+    import pywinstyles  # type: ignore
+except Exception:
+    try:
+        import sys
+
+        base_dir = Path(__file__).parent
+        vendored_root = base_dir / "py-window-styles-main"
+        if (vendored_root / "pywinstyles").exists():
+            sys.path.insert(0, str(vendored_root))
+            import pywinstyles  # type: ignore
+        else:
+            pywinstyles = None  # type: ignore[assignment]
+    except Exception:  # pragma: no cover
+        pywinstyles = None  # type: ignore[assignment]
+
+WINDOW_STYLE_CHOICES = ["mica", "acrylic", "dark", "normal"]
 
 try:
     import customtkinter as ctk
     from tkinter import ttk
+
+    # Collect pre-init UI messages (flushed into UI log after AppGUI init)
+    PREINIT_UI_LOG: list[str] = []
+
+    # Appearance + theme (keep CustomTkinter default theme simple & stable)
+    try:
+        ctk.set_appearance_mode("system")  # "system" | "light" | "dark"
+        ctk.set_default_color_theme("dark-blue")
+    except Exception as e:
+        # If appearance initialization itself fails, keep running with defaults
+        msg = f"[UI] Appearance init failed: {e}"
+        print(msg)
+        PREINIT_UI_LOG.append(msg)
 
     TK_BASE = "ctk"
 except Exception:
@@ -30,8 +65,8 @@ try:
 except Exception:
     pass
 
-from settings_store import SettingsStore, SCHEMA_ALLOWLIST
-from app import AppCore, PageResult
+# unified padding step
+P = 8
 
 WidgetRef = Tuple[str, Any, str, Any]  # (path, widget, kind, orig_type)
 
@@ -44,8 +79,18 @@ class AppGUI:
         self.settings_store = SettingsStore()
         self.settings = self.settings_store.ensure_exists()
 
-        # UI baselines
+        # UI baselines (window style se aplikuje později po inicializaci ui_queue)
         self.root.geometry(self.settings["ui"]["window_geometry"])
+        # Shared fonts for CTk widgets (ttk uses tuple fonts below)
+        if TK_BASE == "ctk":
+            try:
+                self.font_base = ctk.CTkFont(family="Segoe UI", size=13)
+                self.font_heading = ctk.CTkFont(
+                    family="Segoe UI", size=16, weight="bold"
+                )
+            except Exception:
+                self.font_base = None  # type: ignore[assignment]
+                self.font_heading = None  # type: ignore[assignment]
         try:
             self.base_font = (
                 self.settings["ui"]["base_font_family"],
@@ -63,28 +108,55 @@ class AppGUI:
                 font=self.base_font,
             )
             style.configure("Treeview.Heading", font=self.heading_font)
-            style.configure("TNotebook.Tab", font=self.base_font)
+            # K12.5 Úklid po Notebooku - nepoužívej už styl TNotebook.Tab v CTk větvi
+            if TK_BASE != "ctk":
+                style.configure("TNotebook.Tab", font=self.base_font)
         except Exception:
             pass
 
         self.core = AppCore(self.settings_store, log_sink=self._log)
 
-        self.nb = ttk.Notebook(self.root)
-        self.nb.pack(fill="both", expand=True)
-        self.tab_results = (
-            ctk.CTkFrame(self.nb) if TK_BASE == "ctk" else ctk.Frame(self.nb)
-        )
-        self.tab_settings = (
-            ctk.CTkFrame(self.nb) if TK_BASE == "ctk" else ctk.Frame(self.nb)
-        )
-        self.tab_log = ctk.CTkFrame(self.nb) if TK_BASE == "ctk" else ctk.Frame(self.nb)
-        self.nb.add(self.tab_results, text="Results")
-        self.nb.add(self.tab_settings, text="Settings")
-        self.nb.add(self.tab_log, text="Log")
+        try:
+            style = ttk.Style(self.root)
+            cur = style.theme_use()
+            if cur in ("vista", "xpnative", "winnative", "default", "classic"):
+                style.theme_use("clam")
+                self._log(
+                    f"ttk theme switched {cur!r} -> 'clam' to enable color styling"
+                )
+            else:
+                self._log(f"ttk theme: {cur!r}")
+        except Exception as e:
+            self._log(f"ttk theme init failed: {e}")
+
+        # K12.2 Nahraď ttk.Notebook za CTkTabview (pouze když TK_BASE == "ctk")
+        self.root.grid_rowconfigure(0, weight=1)
+        self.root.grid_columnconfigure(0, weight=1)
+
+        if TK_BASE == "ctk":
+            self.nb = ctk.CTkTabview(self.root)
+            self.nb.grid(row=0, column=0, sticky="nsew")
+            for name in ("Results", "Settings", "Log"):
+                self.nb.add(name)
+            self.tab_results = self.nb.tab("Results")
+            self.tab_settings = self.nb.tab("Settings")
+            self.tab_log = self.nb.tab("Log")
+        else:
+            self.nb = ttk.Notebook(self.root)
+            self.nb.grid(row=0, column=0, sticky="nsew")
+            self.tab_results = ctk.Frame(self.nb)
+            self.tab_settings = ctk.Frame(self.nb)
+            self.tab_log = ctk.Frame(self.nb)
+            self.nb.add(self.tab_results, text="Results")
+            self.nb.add(self.tab_settings, text="Settings")
+            self.nb.add(self.tab_log, text="Log")
 
         self._build_results_tab()
         self._build_files_and_settings_tab()  # sjednocené + SCROLL
         self._build_log_tab()
+
+        # K12.4 Zavolej synchronizaci barev po vytvoření tabů a stromů
+        self._sync_ttk_to_ctk_colors()
 
         self.selected_files: List[Path] = []
         self.page_results: Dict[str, List[PageResult]] = {}
@@ -96,7 +168,137 @@ class AppGUI:
         self.root.after(
             self.settings["ui"]["ui_update_interval_ms"], self._process_ui_queue
         )
-        self.nb.select(self.tab_results)
+
+        # K12.1 Diagnostika po startu (po inicializaci ui_queue)
+        self._log(f"UI backend: {TK_BASE}")
+        try:
+            if TK_BASE == "ctk":
+                self._log(f"CTk appearance: {ctk.get_appearance_mode()}")
+        except Exception:
+            pass
+
+        # Apply native Windows window style (po inicializaci ui_queue)
+        try:
+            style = self.settings.get("ui", {}).get("window_style", "mica")
+            self._apply_window_style(style)
+        except Exception as e:
+            self._log(f"Window style initialization failed: {e}")
+
+        # Flush any pre-init UI log messages (e.g. theme fallback) into the log
+        try:
+            if TK_BASE == "ctk":
+                for line in globals().get("PREINIT_UI_LOG", []) or []:
+                    self._log(line)
+        except Exception:
+            pass
+
+        # Výběr záložky podle typu UI
+        try:
+            if TK_BASE == "ctk":
+                self.nb.set("Results")
+            else:
+                self.nb.select(self.tab_results)
+        except Exception:
+            pass
+
+    def _apply_window_style(self, style: str) -> None:
+        if pywinstyles is None:
+            self._log("pywinstyles not available; keeping default window style.")
+            return
+
+        # Validace stylu
+        if style not in WINDOW_STYLE_CHOICES:
+            self._log(f"Invalid window style '{style}', using 'mica' as fallback")
+            style = "mica"
+
+        try:
+            pywinstyles.apply_style(self.root, style)
+
+            # Pro některé styly aplikujeme barvy pouze pokud to dává smysl
+            if style in ["mica", "acrylic", "dark"]:
+                try:
+                    pywinstyles.change_header_color(self.root, color="#00524d")
+                    pywinstyles.change_title_color(self.root, color="white")
+                except Exception as color_e:
+                    self._log(
+                        f"Failed to apply custom colors for style '{style}': {color_e}"
+                    )
+
+            # Vynutíme refresh okna pro lepší aplikaci stylu
+            try:
+                self.root.update_idletasks()
+                self.root.update()
+            except Exception:
+                pass
+
+            self._log(f"Window style applied: {style}")
+        except Exception as e:
+            self._log(f"Failed to apply window style '{style}': {e}")
+            import traceback
+
+            self._log(f"Full traceback: {traceback.format_exc()}")
+
+    # K12.4 Sladění ttk.Treeview s CTk barvami
+    def _sync_ttk_to_ctk_colors(self) -> None:
+        """
+        Sjednotí barvy ttk.Treeview/Heading s CTk tématem a přidá state mapy,
+        aby hlavičky při hover/pressed nepřeblikávaly do světlé.
+        """
+        try:
+            style = ttk.Style(self.root)
+
+            # CTk paleta (Dark/Light podle CTk)
+            tm = ctk.ThemeManager.theme
+            mode = str(ctk.get_appearance_mode()).lower()
+            idx = 1 if "dark" in mode else 0
+            bg = tm["CTkFrame"]["fg_color"][idx]
+            txt = tm["CTkLabel"]["text_color"][idx]
+            sel = tm["CTkButton"]["hover_color"][idx]
+            hd = tm["CTkFrame"]["fg_color"][idx]
+
+            # Vlastní názvy stylů (nepřepisovat globální "Treeview")
+            tv = "App.Treeview"
+            tvh = "App.Treeview.Heading"
+
+            style.configure(
+                tv,
+                background=bg,
+                fieldbackground=bg,
+                foreground=txt,
+                borderwidth=0,
+                relief="flat",
+            )
+            style.map(
+                tv,
+                background=[("selected", sel)],
+                foreground=[("selected", txt)],
+            )
+            style.configure(
+                tvh,
+                background=hd,
+                foreground=txt,
+                borderwidth=0,
+                relief="flat",
+            )
+            style.map(
+                tvh,
+                background=[("active", hd), ("pressed", hd), ("!active", hd)],
+                foreground=[("active", txt), ("pressed", txt), ("!active", txt)],
+            )
+
+            # Aplikuj styl na existující stromy, pokud už jsou vytvořené
+            if hasattr(self, "tree_sides"):
+                try:
+                    self.tree_sides.configure(style=tv)
+                except Exception:
+                    pass
+            if hasattr(self, "tree_details"):
+                try:
+                    self.tree_details.configure(style=tv)
+                except Exception:
+                    pass
+        except Exception as e:
+            self._log(f"TTK color sync failed: {e}")
 
     # ---------- Results ----------
     def _build_results_tab(self) -> None:
@@ -104,18 +306,29 @@ class AppGUI:
         frm.grid_columnconfigure(0, weight=1)
 
         bar = ctk.CTkFrame(frm) if TK_BASE == "ctk" else ctk.Frame(frm)
-        bar.grid(row=0, column=0, sticky="ew", padx=8, pady=6)
+        bar.grid(row=0, column=0, sticky="ew", padx=(P, P), pady=(P, P // 2))
         bar.grid_columnconfigure(5, weight=1)
 
-        self.cmb_filter = ttk.Combobox(
-            bar, values=["All", "OK", "Mismatch"], state="readonly"
-        )
-        self.cmb_filter.current(0)
-        ttk.Label(bar, text="Filter").grid(row=0, column=0, padx=(0, 6))
+        # K12.3 Filter v Results toolbaru - převod ttk → CTk
+        if TK_BASE == "ctk":
+            filter_label = ctk.CTkLabel(bar, text="Filter")
+            self.cmb_filter = ctk.CTkComboBox(
+                bar,
+                values=["All", "OK", "Mismatch"],
+                command=lambda _v: self._refresh_results_tree(),
+            )
+            self.cmb_filter.set("All")
+        else:
+            filter_label = ttk.Label(bar, text="Filter")
+            self.cmb_filter = ttk.Combobox(
+                bar, values=["All", "OK", "Mismatch"], state="readonly"
+            )
+            self.cmb_filter.current(0)
+            self.cmb_filter.bind(
+                "<<ComboboxSelected>>", lambda e: self._refresh_results_tree()
+            )
+        filter_label.grid(row=0, column=0, padx=(0, 6))
         self.cmb_filter.grid(row=0, column=1)
-        self.cmb_filter.bind(
-            "<<ComboboxSelected>>", lambda e: self._refresh_results_tree()
-        )
 
         self.btn_run = (
             ctk.CTkButton(bar, text="Run Analysis", command=self._run_analyze)
@@ -123,12 +336,22 @@ class AppGUI:
             else ctk.Button(bar, text="Run Analysis", command=self._run_analyze)
         )
         self.btn_run.grid(row=0, column=2, padx=8)
+        if TK_BASE == "ctk" and getattr(self, "font_base", None):
+            try:
+                self.btn_run.configure(font=self.font_base)
+            except Exception:
+                pass
         self.btn_export = (
             ctk.CTkButton(bar, text="Export JSON", command=self._export_selected)
             if TK_BASE == "ctk"
             else ctk.Button(bar, text="Export JSON", command=self._export_selected)
         )
         self.btn_export.grid(row=0, column=3, padx=8)
+        if TK_BASE == "ctk" and getattr(self, "font_base", None):
+            try:
+                self.btn_export.configure(font=self.font_base)
+            except Exception:
+                pass
 
         # Status label (visible run feedback)
         try:
@@ -149,35 +372,70 @@ class AppGUI:
             )
         )
         self.lbl_status.grid(row=0, column=5, padx=(8, 0), sticky="e")
+        if TK_BASE == "ctk" and getattr(self, "font_base", None):
+            try:
+                self.lbl_status.configure(font=self.font_base)
+            except Exception:
+                pass
+
+        # Content container grows with window; children use unified spacing
+        content = ctk.CTkFrame(frm) if TK_BASE == "ctk" else ctk.Frame(frm)
+        content.grid(row=1, column=0, sticky="nsew", padx=(P, P), pady=(P, P))
+        frm.grid_rowconfigure(1, weight=1)
+        content.grid_columnconfigure(0, weight=1)
 
         self.txt_ribbon = (
-            ctk.CTkTextbox(frm, height=44)
+            ctk.CTkTextbox(content, height=44)
             if TK_BASE == "ctk"
-            else ctk.Text(frm, height=2)
+            else ctk.Text(content, height=2)
         )
-        self.txt_ribbon.grid(row=1, column=0, sticky="ew", padx=8, pady=(4, 6))
+        self.txt_ribbon.grid(row=0, column=0, sticky="ew", padx=(P, P), pady=(P, 0))
         self.txt_ribbon.configure(state="disabled")
 
         self.tree_sides = ttk.Treeview(
-            frm, columns=("proj_side", "status", "summary"), show="headings", height=12
+            content,
+            columns=("open", "proj_side", "status", "summary"),
+            show="headings",
+            height=12,
         )
+        try:
+            self.tree_sides.configure(style="App.Treeview")
+        except Exception:
+            pass
         for col, txt, w in (
+            ("open", "", 34),
             ("proj_side", "Project/Side", 420),
             ("status", "Status", 100),
             ("summary", "Summary", 500),
         ):
             self.tree_sides.heading(col, text=txt)
-            self.tree_sides.column(col, width=w, anchor="w")
-        self.tree_sides.grid(row=2, column=0, sticky="nsew", padx=8, pady=4)
-        frm.grid_rowconfigure(2, weight=1)
+            # Folder icon column centered, others left aligned
+            anchor = "center" if col == "open" else "w"
+            self.tree_sides.column(
+                col, width=w, anchor=anchor, stretch=False if col == "open" else True
+            )
+        self.tree_sides.grid(row=1, column=0, sticky="nsew", padx=(P, P), pady=(P, 0))
+        content.grid_rowconfigure(1, weight=1)
         self.tree_sides.bind(
             "<<TreeviewSelect>>", lambda e: self._update_details_from_selection()
         )
+        # Click handler for the folder icon column
+        self.tree_sides.bind("<Button-1>", self._on_tree_sides_click)
 
-        ttk.Label(frm, text="Track details").grid(row=3, column=0, sticky="w", padx=8)
-        self.tree_details = ttk.Treeview(
-            frm, columns=("title", "side", "num", "dur", "secs"), show="headings"
+        # K12.3 Nápisy (Labels) - převod ttk → CTk
+        track_details_label = (
+            ctk.CTkLabel(content, text="Track details")
+            if TK_BASE == "ctk"
+            else ttk.Label(content, text="Track details")
         )
+        track_details_label.grid(row=2, column=0, sticky="w", padx=(P, P), pady=(P, 0))
+        self.tree_details = ttk.Treeview(
+            content, columns=("title", "side", "num", "dur", "secs"), show="headings"
+        )
+        try:
+            self.tree_details.configure(style="App.Treeview")
+        except Exception:
+            pass
         for col, txt, w in (
             ("title", "Track", 520),
             ("side", "Side", 80),
@@ -187,8 +445,8 @@ class AppGUI:
         ):
             self.tree_details.heading(col, text=txt)
             self.tree_details.column(col, width=w, anchor="w")
-        self.tree_details.grid(row=4, column=0, sticky="nsew", padx=8, pady=6)
-        frm.grid_rowconfigure(4, weight=1)
+        self.tree_details.grid(row=3, column=0, sticky="nsew", padx=(P, P), pady=(P, P))
+        content.grid_rowconfigure(3, weight=1)
 
     def _set_busy_ui(self, is_busy: bool) -> None:
         self.is_busy = is_busy
@@ -210,7 +468,7 @@ class AppGUI:
 
         # Scrollable area pro settings
         container = ctk.CTkFrame(outer) if TK_BASE == "ctk" else ctk.Frame(outer)
-        container.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
+        container.grid(row=0, column=0, sticky="nsew", padx=(P, P), pady=(P, P))
         container.grid_columnconfigure(0, weight=1)
         container.grid_rowconfigure(0, weight=1)
 
@@ -221,8 +479,13 @@ class AppGUI:
         )
         self.settings_canvas.grid(row=0, column=0, sticky="nsew")
 
-        vscroll = ttk.Scrollbar(
-            container, orient="vertical", command=self.settings_canvas.yview
+        # K12.3 Scroll bar ve Settings - převod ttk → CTk
+        vscroll = (
+            ctk.CTkScrollbar(container, command=self.settings_canvas.yview)
+            if TK_BASE == "ctk"
+            else ttk.Scrollbar(
+                container, orient="vertical", command=self.settings_canvas.yview
+            )
         )
         vscroll.grid(row=0, column=1, sticky="ns")
         self.settings_canvas.configure(yscrollcommand=vscroll.set)
@@ -264,10 +527,35 @@ class AppGUI:
         self.widgets: List[WidgetRef] = []
 
         def add_field(path: str, value: Any, row: int) -> int:
-            ttk.Label(host, text=path).grid(
-                row=row, column=0, padx=8, pady=6, sticky="w"
+            # K12.3 V _build_settings_form u labelu změň
+            label = (
+                ctk.CTkLabel(host, text=path)
+                if TK_BASE == "ctk"
+                else ttk.Label(host, text=path)
             )
+            label.grid(row=row, column=0, padx=(P, P), pady=(P, 0), sticky="w")
             orig_type = type(value).__name__
+
+            # Special case: ui.window_style combobox
+            if path == "ui.window_style":
+                if TK_BASE == "ctk":
+                    cb = ctk.CTkComboBox(host, values=WINDOW_STYLE_CHOICES)
+                    cb.set(self.settings.get("ui", {}).get("window_style", "mica"))
+                else:
+                    cb = ttk.Combobox(
+                        host, values=WINDOW_STYLE_CHOICES, state="readonly"
+                    )
+                    try:
+                        cur = str(
+                            self.settings.get("ui", {}).get("window_style", "mica")
+                        )
+                        if cur in WINDOW_STYLE_CHOICES:
+                            cb.current(WINDOW_STYLE_CHOICES.index(cur))
+                    except Exception:
+                        pass
+                cb.grid(row=row, column=1, padx=(P, P), pady=(P, 0), sticky="ew")
+                self.widgets.append((path, cb, "combo", orig_type))
+                return row + 1
 
             # dlouhé texty (prompts) nechť mají větší text box
             if isinstance(value, str) and (
@@ -278,7 +566,7 @@ class AppGUI:
                     if TK_BASE == "ctk"
                     else ctk.Text(host, height=10)
                 )
-                tb.grid(row=row, column=1, padx=8, pady=6, sticky="nsew")
+                tb.grid(row=row, column=1, padx=(P, P), pady=(P, 0), sticky="nsew")
                 if TK_BASE == "ctk":
                     tb.insert("0.0", value)
                 else:
@@ -292,7 +580,7 @@ class AppGUI:
                     if TK_BASE == "ctk"
                     else ctk.Text(host, height=7)
                 )
-                tb.grid(row=row, column=1, padx=8, pady=6, sticky="nsew")
+                tb.grid(row=row, column=1, padx=(P, P), pady=(P, 0), sticky="nsew")
                 txt = json.dumps(value, ensure_ascii=False, indent=2)
                 if TK_BASE == "ctk":
                     tb.insert("0.0", txt)
@@ -308,12 +596,12 @@ class AppGUI:
                     if TK_BASE == "ctk"
                     else ctk.Checkbutton(host, text="", variable=var)
                 )
-                widget.grid(row=row, column=1, padx=8, pady=6, sticky="w")
+                widget.grid(row=row, column=1, padx=(P, P), pady=(P, 0), sticky="w")
                 self.widgets.append((path, var, "bool", orig_type))
                 return row + 1
 
             ent = ctk.CTkEntry(host) if TK_BASE == "ctk" else ctk.Entry(host)
-            ent.grid(row=row, column=1, padx=8, pady=6, sticky="ew")
+            ent.grid(row=row, column=1, padx=(P, P), pady=(P, 0), sticky="ew")
             ent.insert(0, str(value))
             self.widgets.append((path, ent, "entry", orig_type))
             return row + 1
@@ -337,25 +625,37 @@ class AppGUI:
                     r = add_field(path, val, r)
 
         btns = ctk.CTkFrame(host) if TK_BASE == "ctk" else ctk.Frame(host)
-        btns.grid(row=r, column=0, columnspan=2, sticky="w", padx=8, pady=8)
+        btns.grid(row=r, column=0, columnspan=2, sticky="w", padx=(P, P), pady=(P, P))
         btn_save = (
             ctk.CTkButton(btns, text="Save Settings", command=self._save_settings)
             if TK_BASE == "ctk"
             else ctk.Button(btns, text="Save Settings", command=self._save_settings)
         )
         btn_save.pack(side="left", padx=6)
+        if TK_BASE == "ctk" and getattr(self, "font_base", None):
+            try:
+                btn_save.configure(font=self.font_base)
+            except Exception:
+                pass
         btn_reload = (
             ctk.CTkButton(btns, text="Reload", command=self._reload_settings)
             if TK_BASE == "ctk"
             else ctk.Button(btns, text="Reload", command=self._reload_settings)
         )
         btn_reload.pack(side="left", padx=6)
+        if TK_BASE == "ctk" and getattr(self, "font_base", None):
+            try:
+                btn_reload.configure(font=self.font_base)
+            except Exception:
+                pass
 
     # ---------- Log ----------
     def _build_log_tab(self) -> None:
         frm = self.tab_log
+        frm.grid_rowconfigure(0, weight=1)
+        frm.grid_columnconfigure(0, weight=1)
         self.txt_log = ctk.CTkTextbox(frm) if TK_BASE == "ctk" else ctk.Text(frm)
-        self.txt_log.pack(fill="both", expand=True, padx=8, pady=8)
+        self.txt_log.grid(row=0, column=0, sticky="nsew", padx=(P, P), pady=(P, P))
 
     # ---------- Actions ----------
     def _scan_dir(self) -> None:
@@ -399,13 +699,49 @@ class AppGUI:
                 self.rows_all = []
                 for f in self.selected_files:
                     self._log(f"Processing: {f.name}")
-                    res = self.core.analyze_pdf(f)  # 1 agregovaný výsledek / PDF
+                    # Použijeme nové rozhraní analyze_document
+                    agg_result = self.core.analyze_document(f)
+
+                    # Pro zpětnou kompatibilitu s GUI převedeme na starý formát
+                    if agg_result.success:
+                        # Vytvoříme PageResult s export daty pro GUI
+                        page_result = PageResult(
+                            page_index=0,
+                            success=True,
+                            duration_s=agg_result.duration_s,
+                            export={
+                                "source_file": agg_result.source_file,
+                                "path_id": f"{agg_result.source_file}#ALL",
+                                "tracks": agg_result.tracks,
+                                "side_durations": agg_result.side_durations,
+                            },
+                        )
+                        res = [page_result]
+                    else:
+                        # Chyba - vytvoříme PageResult s chybou
+                        res = [
+                            PageResult(
+                                page_index=-1,
+                                success=False,
+                                duration_s=agg_result.duration_s,
+                                error=agg_result.error,
+                            )
+                        ]
+
                     self.page_results[f.name] = res
                     self.ui_queue.put(("results_update", f.name, res))
-                    if bool(self.settings.get("export", {}).get("auto", True)):
-                        for w in self.core.export_results(f, res):
+                    if (
+                        bool(self.settings.get("export", {}).get("auto", True))
+                        and agg_result.success
+                    ):
+                        for w in self.core.export_aggregated_results(f, agg_result):
                             self._log(f"Exported: {w}")
                 self._log("Done.")
+            except Exception as e:
+                # Zachytíme kritické chyby a pošleme je do UI
+                tb_str = traceback.format_exc()
+                self._log(f"CRITICAL ERROR during analysis:\n{tb_str}")
+                self.ui_queue.put(("analysis_failed", str(e), tb_str))
             finally:
                 # always signal completion back to UI thread
                 self.ui_queue.put(("analysis_done",))
@@ -424,8 +760,15 @@ class AppGUI:
                 p = name_to_path.get(fname)
                 if not p:
                     continue
-                for w in self.core.export_results(p, res):
-                    self._log(f"Exported: {w}")
+                # Převedeme na nové rozhraní a použijeme novou export metodu
+                if res and res[0].success:
+                    agg_result = self._page_result_to_aggregated(res[0], fname)
+                    for w in self.core.export_aggregated_results(p, agg_result):
+                        self._log(f"Exported: {w}")
+                else:
+                    # Fallback na staré rozhraní pro neúspěšné výsledky
+                    for w in self.core.export_results(p, res):
+                        self._log(f"Exported: {w}")
             return
 
         files_to_export: Dict[str, bool] = {}
@@ -438,8 +781,16 @@ class AppGUI:
             if not p:
                 self._log(f"Original file for {fname} not found – skipped.")
                 continue
-            for w in self.core.export_results(p, self.page_results.get(fname, [])):
-                self._log(f"Exported: {w}")
+            res = self.page_results.get(fname, [])
+            # Převedeme na nové rozhraní a použijeme novou export metodu
+            if res and res[0].success:
+                agg_result = self._page_result_to_aggregated(res[0], fname)
+                for w in self.core.export_aggregated_results(p, agg_result):
+                    self._log(f"Exported: {w}")
+            else:
+                # Fallback na staré rozhraní pro neúspěšné výsledky
+                for w in self.core.export_results(p, res):
+                    self._log(f"Exported: {w}")
 
     # ---------- Table pop ----------
     def _update_overview_row(self, fname: str, res: List[PageResult]) -> None:
@@ -512,10 +863,56 @@ class AppGUI:
         for row in self.rows_all:
             if flt in ("OK", "Mismatch") and row["status"] != flt:
                 continue
+            # Add a folder glyph to the first column to open the source PDF
+            open_glyph = "📂"
             iid = self.tree_sides.insert(
-                "", "end", values=(row["proj_side"], row["status"], row["summary"])
+                "",
+                "end",
+                values=(open_glyph, row["proj_side"], row["status"], row["summary"]),
             )
             row["_iid"] = iid
+
+    def _on_tree_sides_click(self, event) -> None:
+        try:
+            region = self.tree_sides.identify_region(event.x, event.y)
+            if region != "cell":
+                return
+            col = self.tree_sides.identify_column(event.x)
+            # '#1' corresponds to the first defined column -> our 'open' column
+            if col != "#1":
+                return
+            iid = self.tree_sides.identify_row(event.y)
+            if not iid:
+                return
+            row = next((r for r in self.rows_all if r.get("_iid") == iid), None)
+            if not row:
+                return
+            name_to_path = {p.name: p for p in self.selected_files}
+            p = name_to_path.get(row.get("file", ""))
+            if not p:
+                self._log("Original PDF path not found for row.")
+                return
+            if not p.exists():
+                self._log(f"PDF does not exist: {p}")
+                return
+            try:
+                # Windows native open
+                if hasattr(os, "startfile"):
+                    os.startfile(str(p))  # type: ignore[attr-defined]
+                    return
+            except Exception as e:
+                self._log(f"os.startfile failed: {e}")
+            try:
+                import webbrowser
+
+                webbrowser.open(str(p))
+            except Exception as e:
+                self._log(f"Failed to open PDF: {e}")
+        except Exception as e:
+            try:
+                self._log(f"Open-click handler failed: {e}\n{traceback.format_exc()}")
+            except Exception:
+                pass
 
     def _update_details_from_selection(self) -> None:
         sel = self.tree_sides.selection()
@@ -604,6 +1001,13 @@ class AppGUI:
                             f"Invalid JSON for {path}: {e}\n{traceback.format_exc()}"
                         )
                         continue
+                elif kind == "combo":
+                    try:
+                        val = str(widget.get())
+                    except Exception:
+                        self._highlight_error(widget)
+                        self._log(f"Cannot read combo value for {path}")
+                        continue
                 else:
                     continue
                 set_by_path(s, path, val)
@@ -622,6 +1026,13 @@ class AppGUI:
         self.settings = s
         self.core.settings = s
         self._apply_ui_settings()
+        try:
+            new_style = self.settings.get("ui", {}).get("window_style", "mica")
+            self._apply_window_style(new_style)
+        except Exception as e:
+            self._log(f"Failed to apply window style from settings: {e}")
+        # K12.4 Zavolej synchronizaci barev po uložení nastavení
+        self._sync_ttk_to_ctk_colors()
         self._log("Settings saved and applied.")
 
     def _reload_settings(self) -> None:
@@ -644,15 +1055,25 @@ class AppGUI:
                 "Treeview", rowheight=ui["treeview_row_height"], font=self.base_font
             )
             style.configure("Treeview.Heading", font=self.heading_font)
-            style.configure("TNotebook.Tab", font=self.base_font)
+            # K12.5 Úklid po Notebooku - nepoužívej už styl TNotebook.Tab v CTk větvi
+            if TK_BASE != "ctk":
+                style.configure("TNotebook.Tab", font=self.base_font)
         except Exception:
             pass
+
+        # K12.4 Zavolej synchronizaci barev po nastavení fontů/rowheight
+        self._sync_ttk_to_ctk_colors()
 
     # ---------- Log pump ----------
     def _log(self, msg: str) -> None:
         ts = time.strftime("%H:%M:%S")
         line = f"[{ts}] {msg}\n"
-        self.ui_queue.put(("log", line))
+        try:
+            q = getattr(self, "ui_queue", None)
+            if q is not None:
+                q.put(("log", line))
+        except Exception:
+            pass
         print(line, end="")
 
     def _process_ui_queue(self) -> None:
@@ -686,6 +1107,23 @@ class AppGUI:
                             self.status_var.set(str(text))  # type: ignore[call-arg]
                     except Exception:
                         self._log(f"Status update failed.\n{traceback.format_exc()}")
+                elif kind == "analysis_failed":
+                    # Zpracování kritické chyby z worker vlákna
+                    error_msg, tb_str = payload
+                    self._log(f"CRITICAL ERROR during analysis:\n{tb_str}")
+                    self._set_busy_ui(False)  # Odblokuj UI i při chybě
+                    try:
+                        if hasattr(self, "status_var") and self.status_var is not None:
+                            self.status_var.set(f"Error: {error_msg}")  # type: ignore[call-arg]
+                    except Exception:
+                        self._log(
+                            f"Status error update failed.\n{traceback.format_exc()}"
+                        )
+                    # Zobrazíme modální dialog uživateli
+                    self._show_error_dialog(
+                        "Analysis Failed",
+                        f"A critical error occurred during analysis:\n\n{error_msg}",
+                    )
                 elif kind == "analysis_done":
                     # flip busy flag and re-enable controls
                     self._set_busy_ui(False)
@@ -755,6 +1193,41 @@ class AppGUI:
                 pass
         except Exception:
             pass
+
+    def _page_result_to_aggregated(
+        self, page_result: PageResult, filename: str
+    ) -> AggregatedResult:
+        """Převede PageResult zpět na AggregatedResult pro nové rozhraní."""
+        if not page_result.success or not page_result.export:
+            return AggregatedResult(
+                source_file=filename,
+                tracks=[],
+                side_durations={},
+                success=False,
+                duration_s=page_result.duration_s,
+                error=page_result.error,
+            )
+
+        export = page_result.export
+        return AggregatedResult(
+            source_file=export.get("source_file", filename),
+            tracks=export.get("tracks", []),
+            side_durations=export.get("side_durations", {}),
+            success=True,
+            duration_s=page_result.duration_s,
+        )
+
+    def _show_error_dialog(self, title: str, message: str) -> None:
+        """Zobrazí modální dialog s chybovou zprávou uživateli."""
+        try:
+            # Import tkinter.messagebox pro zobrazení chyby
+            from tkinter import messagebox
+
+            messagebox.showerror(title, message)
+        except Exception as e:
+            # Fallback - pokud se nepodaří zobrazit dialog, aspoň zalogujeme
+            self._log(f"Failed to show error dialog: {e}")
+            self._log(f"Original error - {title}: {message}")
 
     def run(self) -> None:
         self.root.mainloop()

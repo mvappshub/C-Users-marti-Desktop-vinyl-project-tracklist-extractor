@@ -1,0 +1,276 @@
+# -*- coding: utf-8 -*-
+# type: ignore
+from __future__ import annotations
+
+import time
+import threading
+import queue
+import traceback
+from pathlib import Path
+from typing import List
+
+import customtkinter as ctk
+from settings_store import SettingsStore
+from app import AppCore, AggregatedResult
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv(override=True)
+except Exception:
+    pass
+
+
+class AppGUICTk:
+    def __init__(self) -> None:
+        try:
+            ctk.set_appearance_mode("system")
+            ctk.set_default_color_theme("dark-blue")
+        except Exception:
+            pass
+
+        self.root = ctk.CTk()
+        self.root.title("Tracklist Extractor (CTk)")
+
+        self.settings_store = SettingsStore()
+        self.settings = self.settings_store.ensure_exists()
+        self.core = AppCore(self.settings_store, log_sink=self._log)
+
+        try:
+            self.root.geometry(self.settings["ui"]["window_geometry"])  # type: ignore[index]
+        except Exception:
+            self.root.geometry("1200x800")
+        self.root.grid_rowconfigure(0, weight=1)
+        self.root.grid_columnconfigure(0, weight=1)
+
+        # UI tabs
+        self.tabs = ctk.CTkTabview(self.root)
+        self.tabs.grid(row=0, column=0, sticky="nsew")
+        for name in ("Results", "Settings", "Log"):
+            self.tabs.add(name)
+        self.tab_results = self.tabs.tab("Results")
+        self.tab_settings = self.tabs.tab("Settings")
+        self.tab_log = self.tabs.tab("Log")
+
+        # Build tabs
+        self._build_results_tab()
+        self._build_settings_tab()
+        self._build_log_tab()
+
+        # Async/UI state
+        self.is_busy: bool = False
+        self.selected_files: List = []
+        self.ui_queue: "queue.Queue" = queue.Queue()
+        try:
+            interval = int(self.settings["ui"]["ui_update_interval_ms"])  # type: ignore[index]
+        except Exception:
+            interval = 50
+        self.root.after(interval, self._process_ui_queue)
+
+        self._log("CTk GUI initialized.")
+        self._set_status("Idle")
+
+    # --------------------------- UI builders ---------------------------
+    def _build_results_tab(self) -> None:
+        P = 10
+        frm = self.tab_results
+        frm.grid_rowconfigure(1, weight=1)
+        frm.grid_columnconfigure(0, weight=1)
+
+        bar = ctk.CTkFrame(frm)
+        bar.grid(row=0, column=0, sticky="ew", padx=P, pady=(P, P//2))
+        bar.grid_columnconfigure(3, weight=1)
+
+        self.btn_run = ctk.CTkButton(bar, text="Run Analysis", command=self._run_analyze)
+        self.btn_run.grid(row=0, column=0, padx=(0,8))
+
+        self.btn_export = ctk.CTkButton(bar, text="Export JSON", command=self._export)
+        self.btn_export.grid(row=0, column=1)
+
+        self.status_var = ctk.StringVar(value="")
+        ctk.CTkLabel(bar, textvariable=self.status_var).grid(row=0, column=3, padx=(8,0), sticky="e")
+
+        content = ctk.CTkFrame(frm)
+        content.grid(row=1, column=0, sticky="nsew", padx=P, pady=(P//2, P))
+        content.grid_rowconfigure(2, weight=1)
+        content.grid_columnconfigure(0, weight=1)
+
+        self.txt_ribbon = ctk.CTkTextbox(content, height=44)
+        self.txt_ribbon.grid(row=0, column=0, sticky="ew")
+        self._ribbon_set_text("Ready.")
+        self.txt_ribbon.configure(state="disabled")
+
+        self.rows_frame = ctk.CTkScrollableFrame(content)
+        self.rows_frame.grid(row=1, column=0, sticky="nsew", pady=(P, P//2))
+
+        self.details_box = ctk.CTkTextbox(content, height=200)
+        self.details_box.grid(row=2, column=0, sticky="nsew")
+        self.details_box.insert("0.0", "Track details will appear here.")
+        self.details_box.configure(state="disabled")
+
+    def _build_settings_tab(self) -> None:
+        P = 10
+        frm = self.tab_settings
+        frm.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            frm,
+            text=("Settings UI will be implemented in K4.\n"
+                  "Aktuálně můžete upravit settings.json ručně."),
+            justify="left",
+        ).grid(row=0, column=0, sticky="w", padx=P, pady=(P, P//2))
+        row = ctk.CTkFrame(frm)
+        row.grid(row=1, column=0, sticky="ew", padx=P)
+        ctk.CTkButton(row, text="Open settings.json", command=self._open_settings_file).pack(side="left")
+
+    def _build_log_tab(self) -> None:
+        P = 10
+        frm = self.tab_log
+        frm.grid_rowconfigure(0, weight=1)
+        frm.grid_columnconfigure(0, weight=1)
+        self.txt_log = ctk.CTkTextbox(frm)
+        self.txt_log.grid(row=0, column=0, sticky="nsew", padx=P, pady=P)
+
+    # ------------------------------- Actions -------------------------------
+    def _scan_dir(self) -> None:
+        try:
+            base = str(self.settings.get("input", {}).get("default_dir", ""))
+            path = Path(base).expanduser()
+            files = sorted([p for p in path.glob("*.pdf")]) if path.exists() and path.is_dir() else []
+        except Exception:
+            files = []
+        self.selected_files = files
+        self._log(f"Loaded {len(files)} PDFs from: {path if 'path' in locals() else base}")
+
+    def _set_busy_ui(self, is_busy: bool) -> None:
+        self.is_busy = is_busy
+        state = "disabled" if is_busy else "normal"
+        try:
+            self.btn_run.configure(state=state)
+            self.btn_export.configure(state=state)
+        except Exception:
+            pass
+
+    def _run_analyze(self) -> None:
+        if self.is_busy:
+            self._log("Analysis already running – ignored.")
+            return
+        if not self.selected_files:
+            self._scan_dir()
+        if not self.selected_files:
+            self._log("No PDFs to analyze.")
+            return
+
+        self._set_busy_ui(True)
+        self.ui_queue.put(("status", "Analyzing…"))
+
+        def worker() -> None:
+            try:
+                for f in self.selected_files:
+                    self._log(f"Processing: {f.name}")
+                    agg: AggregatedResult = self.core.analyze_document(f)
+                    if agg.success:
+                        if bool(self.settings.get("export", {}).get("auto", True)):
+                            for w in self.core.export_aggregated_results(f, agg):
+                                self._log(f"Exported: {w}")
+                    else:
+                        self._log(f"Failed: {f.name} – {agg.error}")
+                self._log("Done.")
+            except Exception as e:
+                tb_str = traceback.format_exc()
+                self.ui_queue.put(("analysis_failed", str(e), tb_str))
+            finally:
+                self.ui_queue.put(("analysis_done",))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _export(self) -> None:
+        if self.is_busy:
+            self._log("Export is disabled during analysis.")
+            return
+        self._log("Export pressed (wire into selections in K5).")
+
+    def _open_settings_file(self) -> None:
+        try:
+            p = self.settings_store.path
+            if hasattr(p, "exists") and p.exists():
+                import os
+                if hasattr(os, "startfile"):
+                    os.startfile(str(p))
+                    return
+        except Exception:
+            pass
+        try:
+            import webbrowser
+            webbrowser.open(str(self.settings_store.path))
+        except Exception:
+            self._log("Cannot open settings.json.")
+
+    # ------------------------------ Logging & pump ------------------------------
+    def _log(self, msg: str) -> None:
+        ts = time.strftime("%H:%M:%S")
+        line = f"[{ts}] {msg}\n"
+        try:
+            self.txt_log.insert("end", line)
+            self.txt_log.see("end")
+        except Exception:
+            pass
+        try:
+            self.txt_ribbon.configure(state="normal")
+            self._ribbon_set_text(msg)
+            self.txt_ribbon.configure(state="disabled")
+        except Exception:
+            pass
+
+    def _ribbon_set_text(self, text: str) -> None:
+        try:
+            self.txt_ribbon.delete("1.0", "end")
+            self.txt_ribbon.insert("end", text)
+            self.txt_ribbon.see("end")
+        except Exception:
+            pass
+
+    def _set_status(self, text: str) -> None:
+        try:
+            self.status_var.set(text)
+        except Exception:
+            pass
+
+    def _process_ui_queue(self) -> None:
+        try:
+            while True:
+                kind, *payload = self.ui_queue.get_nowait()
+                if kind == "log":
+                    (line,) = payload
+                    self._log(str(line))
+                elif kind == "status":
+                    (text,) = payload
+                    self._set_status(str(text))
+                elif kind == "analysis_failed":
+                    error_msg, tb_str = payload
+                    self._log(f"CRITICAL ERROR during analysis:\n{tb_str}")
+                    self._set_busy_ui(False)
+                    self._set_status(f"Error: {error_msg}")
+                elif kind == "analysis_done":
+                    self._set_busy_ui(False)
+                    self._set_status("Idle")
+        except queue.Empty:
+            pass
+        finally:
+            try:
+                interval = int(self.settings["ui"]["ui_update_interval_ms"])  # type: ignore[index]
+            except Exception:
+                interval = 50
+            self.root.after(interval, self._process_ui_queue)
+
+    # ------------------------------ Run loop ------------------------------
+    def run(self) -> None:
+        self.root.mainloop()
+
+
+def main() -> None:  # pragma: no cover
+    AppGUICTk().run()
+
+
+if __name__ == "__main__":  # pragma: no cover
+    main()
+
+

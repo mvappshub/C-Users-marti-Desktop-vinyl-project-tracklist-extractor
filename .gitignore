@@ -61,7 +61,6 @@ logs/
 settings.json
 
 TECHNICAL_DOCUMENTATION.md
-README.md
 config.toml
 venv
 venv/
@@ -73,4 +72,14 @@ exports
 /docs/
 *.pdf
 *.json
+# keep the theme JSON tracked
+!themes/brand.json
+!theme/brand.json
+
+
+# Local venv and tool caches
+/.venv/
+/.pytest_cache/
+/.ruff_cache/
+/.mypy_cache/
 

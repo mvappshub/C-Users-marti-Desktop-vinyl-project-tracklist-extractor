@@ -118,6 +118,19 @@ class PageResult:
     export: Optional[Dict[str, Any]] = None
 
 
+# ---------- Aggregated result ----------
+@dataclass
+class AggregatedResult:
+    """Agregovaný výsledek analýzy celého dokumentu."""
+
+    source_file: str
+    tracks: List[Dict[str, Any]]
+    side_durations: Dict[str, str]
+    success: bool
+    duration_s: float
+    error: Optional[str] = None
+
+
 # ---------- Core (single-pass extractor) ----------
 class AppCore:
     def __init__(
@@ -419,6 +432,77 @@ class AppCore:
             )
         ]
 
+    def analyze_document(self, pdf_path: Path) -> AggregatedResult:
+        """
+        Analyzuje celý dokument a vrátí agregovaný výsledek.
+
+        Tato metoda nahrazuje analyze_pdf s jasnějším kontraktem:
+        - Vrací jeden AggregatedResult místo List[PageResult] s jediným prvkem
+        - Jasně odděluje logiku analýzy od agregace
+        - Lepší error handling
+        """
+        t_all = time.perf_counter()
+
+        try:
+            images = self.render_pdf_images(pdf_path)
+        except Exception as e:
+            return AggregatedResult(
+                source_file=pdf_path.name,
+                tracks=[],
+                side_durations={},
+                success=False,
+                duration_s=time.perf_counter() - t_all,
+                error=f"render error: {e}",
+            )
+
+        primary_prompt = self._s_str("prompts.primary", "")
+        extra = self._s_str("prompts.user_instructions", "")
+        if extra:
+            primary_prompt = primary_prompt.rstrip() + "\n" + extra
+
+        all_tracks: List[Dict[str, Any]] = []
+        pages_ok = 0
+
+        for i, im in enumerate(images):
+            try:
+                jd = self.call_vlm_json(primary_prompt, [im])
+                raw = list(jd.get("tracks", []) or [])
+                cons = self._consolidate(raw)
+                all_tracks.extend(cons)
+                pages_ok += 1
+            except Exception as e:
+                self.log(f"Error processing page {i+1} of {pdf_path.name}: {e}")
+                # Pokračujeme s dalšími stránkami i při chybě na jedné stránce
+
+        if pages_ok == 0:
+            return AggregatedResult(
+                source_file=pdf_path.name,
+                tracks=[],
+                side_durations={},
+                success=False,
+                duration_s=time.perf_counter() - t_all,
+                error="No pages processed successfully",
+            )
+
+        # Agregace všech tracků
+        agg_tracks = self._consolidate(all_tracks)
+        side_durations = self._side_totals(agg_tracks)
+
+        duration = time.perf_counter() - t_all
+        self.log(
+            f"Processed {pdf_path.name} in {duration:.1f}s, "
+            f"sides={sorted(set((t.get('side') or '').strip() for t in agg_tracks if (t.get('side') or '').strip()))}, "
+            f"tracks={len(agg_tracks)}"
+        )
+
+        return AggregatedResult(
+            source_file=pdf_path.name,
+            tracks=agg_tracks,
+            side_durations=side_durations,
+            success=True,
+            duration_s=duration,
+        )
+
     # ---- Export helpers (po stranách desky) ----
     def export_results(self, pdf_path: Path, results: List[PageResult]) -> List[Path]:
         out_dir = Path(self.settings["export"]["default_dir"])
@@ -441,6 +525,38 @@ class AppCore:
             payload = {
                 "source_file": pdf_path.name,
                 "path_id": f"{pdf_path.name}#Side_{side}",
+                "tracks": items,
+                "side_durations": {side: self._side_totals(items).get(side, "00:00")},
+            }
+            p = out_dir / f"{pdf_path.stem}_Side_{side}.json"
+            p.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            written.append(p)
+
+        return written
+
+    def export_aggregated_results(
+        self, pdf_path: Path, result: AggregatedResult
+    ) -> List[Path]:
+        """Export výsledků z AggregatedResult (nové rozhraní)."""
+        out_dir = Path(self.settings["export"]["default_dir"])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        written: List[Path] = []
+
+        if not result.success or not result.tracks:
+            return written
+
+        tracks = result.tracks
+        by_side: Dict[str, List[Dict[str, Any]]] = {}
+        for t in tracks:
+            s = (t.get("side") or "").strip() or "?"
+            by_side.setdefault(s, []).append(t)
+
+        for side, items in by_side.items():
+            payload = {
+                "source_file": result.source_file,
+                "path_id": f"{result.source_file}#Side_{side}",
                 "tracks": items,
                 "side_durations": {side: self._side_totals(items).get(side, "00:00")},
             }

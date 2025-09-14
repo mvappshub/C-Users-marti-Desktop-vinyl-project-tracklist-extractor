@@ -52,6 +52,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "heading_font_size": 12,
         "treeview_row_height": 28,
         "ui_update_interval_ms": 50,
+        "window_style": "mica",  # mica|acrylic|dark|normal
     },
 }
 
@@ -84,6 +85,7 @@ SCHEMA_ALLOWLIST: set[str] = {
     "ui.heading_font_size",
     "ui.treeview_row_height",
     "ui.ui_update_interval_ms",
+    "ui.window_style",
 }
 
 
